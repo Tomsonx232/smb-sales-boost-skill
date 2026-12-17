@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-SMB Sales Boost API client - part of the smb-sales-boost agent skill (v1.9.6).
+SMB Sales Boost API client - part of the smb-sales-boost agent skill (v1.11.0).
 
 One dependency-free command (Python 3.8+ standard library only) for every
 SMB Sales Boost REST API call. It handles authentication, parameter encoding,
@@ -62,9 +62,12 @@ Options
 Examples
   export SMB_SALES_BOOST_API_KEY=smbk_...
   python3 smb_api.py GET /me
-  python3 smb_api.py GET /leads/preview --params '{"positiveKeywords":["*dental*","*dentist*"],"stateInclude":["TX"],"limit":25}'
-  python3 smb_api.py GET /leads --params '{"positiveKeywords":["*dental*"],"stateInclude":["TX"],"limit":25,"maxCredits":25}' --compact
-  python3 smb_api.py POST /leads/export --body '{"filters":{"positiveKeywords":["*med*spa*"],"stateInclude":["FL"]},"maxCredits":100}'
+  python3 smb_api.py GET /leads/preview --params '{"businessType":"dental practices","stateInclude":["TX"],"limit":25}'
+  python3 smb_api.py GET /categories --params '{"query":"med spas"}'
+  python3 smb_api.py GET /leads --params '{"businessType":"dental practices","stateInclude":["TX"],"limit":25,"maxCredits":25}' --compact
+  python3 smb_api.py POST /leads/export --body '{"filters":{"businessType":"med spas","stateInclude":["FL"]},"maxResults":100,"maxCredits":100}'
+  python3 smb_api.py GET /leads/preview --params '{"nameIncludeTerms":["smile"],"stateInclude":["TX"],"limit":25}'
+                       (a word in company names; for a kind of business use businessType)
   python3 smb_api.py GET /export-history/412/download
   python3 smb_api.py POST /purchase-credits --body '{"creditCount":500}' --confirm
   python3 smb_api.py GET /integrations
@@ -76,10 +79,10 @@ Credit caps
   have, free). Without it the call needs --confirm, because it can spend up to
   the page limit (GET /leads) or the whole balance (export). A maxCredits of
   null, a negative number, a decimal, a boolean or text is refused before
-  anything is sent, because the API would treat it as "no cap". On GET /leads
-  a limit, when given, must be a whole number from 1 to 1000, given once (the
-  API reads 0 or a bad value as 100, and the page limit is the most one call
-  can spend).
+  anything is sent (an export would treat null as "no cap"; the API answers
+  400 for the rest). On GET /leads a limit, when given, must be a whole number
+  from 1 to 1000, given once (the API answers 400 for 0 or a bad value there,
+  and the page limit is the most one call can spend).
 
 Integrations
   Integrations send lead data (business contact details) to outside systems
@@ -135,7 +138,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "1.9.6"
+__version__ = "1.11.0"
 
 API_ORIGIN = "https://smbsalesboost.com"
 API_PREFIX = "/api/v1"
@@ -160,8 +163,14 @@ EXTENSION_BY_CONTENT_TYPE = {
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
 }
 
-# These two endpoints are public: an API key is never sent to them.
-PUBLIC_ENDPOINTS = ("/purchase", "/claim-key")
+# These endpoints are public: an API key is never sent to them.
+PUBLIC_ENDPOINTS = (
+    "/purchase",
+    "/claim-key",
+    "/cold-email/checkout/sessions",
+    "/cold-email/checkout/session-status",
+)
+PUBLIC_ENDPOINT_PREFIXES: tuple[str, ...] = ()
 # Presigned download links are only ever fetched from Amazon S3 hosts, over HTTPS.
 PRESIGNED_HOST_RE = re.compile(r"(?:[a-z0-9.-]+\.)?s3(?:[.-][a-z0-9-]+)*\.amazonaws\.com")
 
@@ -175,7 +184,8 @@ EXPORT_SPLIT_KEYS = COMMA_LIST_PARAMS | frozenset([
     "cityInclude", "cityExclude", "zipInclude", "zipExclude", "streetInclude", "streetExclude",
 ])
 # Export filter keys that also accept a string, so they are left alone.
-EXPORT_STRING_OK_KEYS = frozenset(["positiveKeywords", "negativeKeywords", "orColumns"])
+# categories (1.10.0): 1 to 4 exact category names, a JSON array (a comma-separated string is read too).
+EXPORT_STRING_OK_KEYS = frozenset(["positiveKeywords", "negativeKeywords", "orColumns", "categories"])
 # Every other export filter with one of these suffixes must be a real JSON array.
 EXPORT_LIST_SUFFIXES = ("Include", "Exclude", "IncludeTerms", "ExcludeTerms", "Values")
 EXPORT_INT_KEYS = ("maxLeads", "maxResults", "maxCredits")
@@ -184,12 +194,12 @@ EXPORT_BOOL_KEYS = ("excludePurchased", "inline")
 COMPACT_FIELDS = (
     "id", "Company Name", "City", "State", "Phone Primary", "Email Primary",
     "Registered URL", "AI Categories", "Last Buying Signal", "Buying Signal Type",
-    "contactExported",
+    "contactExported", "matchedBy", "matchedCategories",
 )
 
 HEADERS_TO_REPORT = (
     "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset",
-    "Retry-After", "X-Credits-Capped", "X-Lead-Query-Path",
+    "Retry-After", "X-Credits-Capped", "X-Lead-Query-Path", "X-Lead-Query-Path-Extra",
     "X-SMBSB-Job-Id", "X-SMBSB-Job-Status",
 )
 
@@ -197,6 +207,7 @@ EXPORT_RE = re.compile(r"/leads/export")
 HISTORY_LINK_RE = re.compile(r"/export-history/(\d+)/download-url")
 ENRICHMENT_LINK_RE = re.compile(r"/enrichments/(\d+)/download")
 TRIGGER_RE = re.compile(r"/email-schedules/\d+/trigger")
+OPT_OUT_REMOVE_RE = re.compile(r"/email-schedules/\d+/opt-outs/remove")
 SCHEDULE_RECIPIENT_KEYS = ("recipients", "fullCopyRecipients", "combinedRecipients", "combinedFileEnabled")
 SCHEDULE_SEARCH_KEYS = ("filterPresetId", "maxLeadsPerEmail")
 SCHEDULE_RE = re.compile(r"/email-schedules/\d+")
@@ -439,8 +450,8 @@ EXPORT_IGNORED_FILTER_KEYS = ("search", "page", "limit")
 def checked_max_credits(value, where):
     """Return maxCredits as a whole number of 0 or more, or raise UsageError.
 
-    The API treats null (and, on GET /leads, any non-number or negative value) as "no cap",
-    so anything that is not a plain whole number is refused instead of being sent or dropped.
+    An export treats null as "no cap" and the API answers 400 for any other value that is
+    not a whole number of 0 or more, so such a value is refused here instead of being sent.
     """
     if value is None:
         raise UsageError(
@@ -471,8 +482,8 @@ def check_leads_max_credits(params, endpoint_query):
         sources.append("params")
     sources.extend("endpoint" for key, _ in endpoint_query if key == "maxCredits")
     if len(sources) > 1:
-        raise UsageError("maxCredits is given more than once; the API then ignores it and the search has "
-                         "no credit cap. Send it once, in --params.")
+        raise UsageError("maxCredits is given more than once; the API answers 400 for a repeated maxCredits. "
+                         "Send it once, in --params.")
     if "maxCredits" in params:
         params["maxCredits"] = checked_max_credits(params["maxCredits"], "maxCredits")
     for index, (key, value) in enumerate(endpoint_query):
@@ -483,9 +494,9 @@ def check_leads_max_credits(params, endpoint_query):
 def checked_leads_limit(value, where):
     """Return a GET /leads limit as a whole number from 1 to 1000, or raise UsageError.
 
-    The API reads 0 or a non-numeric value as the default page of 100 (a negative value as 1, "5abc" as 5),
-    and the page limit is the most credits one call can spend, so only a plain whole number in range
-    is accepted instead of guessing what the server will do with it.
+    The API answers 400 for a limit that is not a whole number of 1 or more (0, a negative value, a decimal,
+    text such as "5abc"), and the page limit is the most credits one call can spend, so only a plain whole
+    number in range is accepted and anything else is refused here before it is sent.
     """
     if value is None:
         raise UsageError("%s is null; leave it out for the default page of %d, or send a whole number from 1 to "
@@ -500,12 +511,10 @@ def checked_leads_limit(value, where):
         number = int(value)
     else:
         raise UsageError("%s must be a whole number from 1 to %d (a JSON number such as 25), got %s; the API "
-                         "would read another value as a different page size" % (where, LEADS_MAX_LIMIT,
-                                                                                 json.dumps(value)[:60]))
+                         "answers 400 for anything else" % (where, LEADS_MAX_LIMIT, json.dumps(value)[:60]))
     if number == 0:
-        raise UsageError("%s 0 is treated as %d by the API, so this page could spend up to %d credits. Send a "
-                         "whole number from 1 to %d, or use GET /leads/preview (free) for counts"
-                         % (where, LEADS_DEFAULT_LIMIT, LEADS_DEFAULT_LIMIT, LEADS_MAX_LIMIT))
+        raise UsageError("%s 0 is not a page size (the API answers 400 for it). Send a whole number from 1 to "
+                         "%d, or use GET /leads/preview (free) for counts" % (where, LEADS_MAX_LIMIT))
     if number < 0:
         raise UsageError("%s must be a whole number from 1 to %d, got %d" % (where, LEADS_MAX_LIMIT, number))
     if number > LEADS_MAX_LIMIT:
@@ -518,8 +527,8 @@ def check_leads_limit(params, endpoint_query):
     """Validate limit for GET /leads, from --params or the endpoint's own query string."""
     count = (1 if "limit" in params else 0) + sum(1 for key, _ in endpoint_query if key == "limit")
     if count > 1:
-        raise UsageError("limit is given more than once; the API then reads the first value and the page can "
-                         "be larger than intended. Send it once, in --params.")
+        raise UsageError("limit is given more than once; the API answers 400 for a repeated limit. "
+                         "Send it once, in --params.")
     if "limit" in params:
         params["limit"] = checked_leads_limit(params["limit"], "limit")
     for index, (key, value) in enumerate(endpoint_query):
@@ -664,21 +673,46 @@ def confirmation_reason(method, path, body, query=None):
                     "without losing that list, pause it instead (PATCH /email-schedules/{id} with {\"isActive\": false})")
         return "it permanently deletes data"
     if method == "POST":
+        if path == "/cold-email/top-ups":
+            return "it charges the saved payment method on file immediately to purchase Cold Email credits"
+        if path == "/cold-email/account/close":
+            return "it permanently closes the Cold Email account and stops all future outreach"
+        if re.fullmatch(r"/cold-email/campaigns/\d+/approve", path):
+            return "it submits the Cold Email campaign for screening and activation, which sends outbound emails and spends Cold Email credits"
+        if re.fullmatch(r"/cold-email/campaigns/\d+/archive", path):
+            return "it archives the Cold Email campaign and stops any further sending from it"
+        if re.fullmatch(r"/cold-email/custom-lists/\d+/archive", path):
+            return "it archives the uploaded custom lead list so it can no longer be used in new campaigns"
+        if re.fullmatch(r"/cold-email/replies/\d+/approve", path):
+            return "it sends the drafted reply email to an external prospect right now, which cannot be undone"
+        if re.fullmatch(r"/cold-email/billing/payment-methods/[^/]+/remove", path):
+            return "it removes and detaches the saved payment method from the Cold Email account"
         if path == "/purchase":
             return "it starts a paid subscription checkout (the card is charged at checkout, or automatically when a free trial ends)"
         if path == "/purchase-credits":
             return ("it charges the card on file immediately, and the new credits restart every email schedule "
                     "that was paused for insufficient credits (they email their recipients again at their next run)")
         if path == "/subscription/change-plan":
-            return ("it changes the plan and can charge the card on file immediately; an upgrade, an early "
+            return ("it changes the plan and can charge the card on file immediately; it also removes a "
+                    "scheduled cancellation (the subscription then keeps renewing); an upgrade, an early "
                     "trial activation or a trial switch to a larger plan also restarts email schedules paused "
                     "for insufficient credits")
         if path == "/subscription/cancel":
-            return "it cancels the subscription"
-        if path == "/ai/generate-keywords":
-            return "it deletes ALL existing keyword lists before generating new ones"
+            if body.get("endTrialNow") is True:
+                return ("it cancels the subscription; during the free trial it ends the trial IMMEDIATELY and "
+                        "removes access and all credits (purchased credits included), which cannot be restored; "
+                        "a paid subscription is cancelled at the end of the billing period instead, and that "
+                        "also switches the overage budget off and charges any unbilled overage to the card on "
+                        "file now")
+            return ("it cancels the subscription at the end of the billing period, when the remaining credits are "
+                    "deleted; it also switches the overage budget off and charges any unbilled overage to the card "
+                    "on file now (during a free trial the server refuses it without \"endTrialNow\": true, because "
+                    "a trial cancel ends the trial and its access at once)")
         if TRIGGER_RE.fullmatch(path):
             return "it emails leads to the schedule's recipients right now and spends credits"
+        if OPT_OUT_REMOVE_RE.fullmatch(path):
+            return ("it removes a recipient's opt-out, so that person gets this schedule's emails again from the "
+                    "next email; do it only when that person asked to receive them again")
         if path == "/email-schedules" and body.get("isActive", True) is not False:
             return ("it creates an ACTIVE schedule that emails real recipients within about 15 minutes "
                     "and spends credits (create it with \"isActive\": false to review it first)")
@@ -717,6 +751,9 @@ def confirmation_reason(method, path, body, query=None):
                     "leadId you already received goes to your other integrations subscribed to lead.updated "
                     "when it changed since you last received it (a newer Last Buying Signal)"
                     % OUTSIDE_DESTINATION)
+    if method == "PUT":
+        if path == "/cold-email/auto-top-up" and body.get("status") == "on":
+            return "it authorizes automatic future card charges for Cold Email credit top-ups (and may charge immediately if the balance is below the trigger level)"
     if method == "PATCH":
         if INTEGRATION_MAPPING_RE.fullmatch(path):
             return ("it changes which lead fields are written to the connected CRM, an outside system, on "
@@ -1157,6 +1194,10 @@ def handle_export(ctx, data, headers):
                 result = write_bytes(ctx.output_dir, name, decode_inline_file(entry))
             elif entry.get("downloadUrl"):
                 result = download_api_path(ctx, entry["downloadUrl"], name)
+            elif entry.get("error"):
+                # e.g. file_not_stored: the server's message names the no-cost re-export.
+                result = {"fileName": name, "error": str(entry.get("error")),
+                          "advice": str(entry.get("message") or "")}
             else:
                 result = {"fileName": name, "error": "the response had neither file data nor a download link"}
         except (LocalFileError, NetworkError) as exc:
@@ -1436,8 +1477,14 @@ def handle_response(ctx, status, response):
     payload = data.get("data") if isinstance(data, dict) else None
     if isinstance(payload, dict) and payload.get("requiresKeywords"):
         note("no positive filter was sent, so no leads were returned and no credits were used. Add "
-             "positiveKeywords (or nameIncludeTerms, urlIncludeTerms, crawledUrlIncludeTerms or "
-             "descriptionIncludeTerms).")
+             "businessType (plain words for a kind of business, such as dental practices) or "
+             "categories, or positiveKeywords (or nameIncludeTerms, urlIncludeTerms, "
+             "crawledUrlIncludeTerms or descriptionIncludeTerms).")
+    if (ctx.method == "POST" and ctx.path == "/purchase-credits" and isinstance(payload, dict)
+            and payload.get("status") == "processing"):
+        note("the bank is still processing this payment, so no credits were added yet; they are added "
+             "automatically when it goes through (the account owner is emailed if it fails). This is not "
+             "an error: do not retry it (a new purchase answers 409 payment_processing until then).")
     emit(compact_view(data) if ctx.args.compact else data)
     holds_secret = ctx.method == "POST" and ctx.path == "/integrations/webhook"
     if holds_secret:
@@ -1480,14 +1527,18 @@ CONFIRM_HELP = """\
                 PATCH /auto-top-up or /overage-budget with "enabled": true
   credits:      GET /leads and POST /leads/export without maxCredits, POST /enrichments
   email:        POST /email-schedules/{id}/trigger, creating or activating a schedule, changing
-                the recipients, preset or maxLeadsPerEmail of a schedule that is not paused
+                the recipients, preset or maxLeadsPerEmail of a schedule that is not paused,
+                POST /email-schedules/{id}/opt-outs/remove (only when that person asked to
+                receive the emails again)
   lead data to an outside destination (integrations):
                 POST /integrations/webhook, POST /integrations/{provider}/connect,
                 PATCH /integrations/{id} with subscriptions, defaultTargetUrl, pipedriveDeals,
                 apiKey or "status": "connected", POST /integrations/{id}/test, /push-lead,
                 /deliveries/{deliveryId}/retry and /field-mapping/test,
                 PATCH /integrations/{id}/field-mapping
-  other:        POST /subscription/cancel, POST /ai/generate-keywords, every DELETE
+  other:        POST /subscription/cancel (a free trial also needs {"endTrialNow": true}:
+                it ends the trial and its credits at once; a paid cancel also switches the
+                overage budget off and charges any unbilled overage now), every DELETE
 
 maxCredits must be a whole number of 0 or more; null, negative, decimal, true/false or text
 values are refused before anything is sent. On GET /leads, limit must be a whole number from
@@ -1573,7 +1624,7 @@ def run(args):
     query_pairs = endpoint_query + encode_query(params, notes)
     notes.extend(pre_send_notes(method, path, set(key for key, _ in query_pairs), body))
 
-    is_public = path in PUBLIC_ENDPOINTS
+    is_public = path in PUBLIC_ENDPOINTS or any(path.startswith(p) for p in PUBLIC_ENDPOINT_PREFIXES)
     if key_arg is not None and key_arg.strip().lower() != "none":
         api_key = clean_api_key(key_arg)
         note("the API key was passed on the command line; prefer the %s environment variable" % KEY_ENV_VAR_NAME)

@@ -2,9 +2,86 @@
 
 > **Note for AI agents:** This file and the other files in this skill folder may be truncated when opened. Always read files fully, in chunks if necessary, so that no instructions, endpoints or examples are missed. The agent instructions are in `SKILL.md` and `REFERENCE.md`.
 
-Find and export growing local businesses with plain-language requests. This skill connects an AI agent (Claude Code, OpenClaw and other agents that support skills) to the [SMB Sales Boost](https://smbsalesboost.com) lead database of small and medium-sized businesses in the United States. Every lead carries a **Last Buying Signal**, the date something changed that makes the business worth contacting now: it was newly added, or it got a new phone number, email address or address, or added or changed a social profile.
+Automate **SMB Sales Boost Cold Email** (primary product: done-for-you cold email campaigns, custom lead list uploads, prospect replies, stats, and billing) and **SMB Sales Boost Data** (US local business lead database with Last Buying Signal filtering, exports, enrichments, and CRM/webhook integrations) with plain-language requests. This skill connects an AI agent (Claude Code, OpenClaw and other agents that support skills) to [SMB Sales Boost](https://smbsalesboost.com) using one unified `smbk_` API key.
 
-Ask things like "find med spas in Florida with a buying signal this week", "export 500 dental practices in Texas, spend at most 300 credits" or "get the contact details for these 200 websites", and the agent turns them into the right API calls.
+Ask things like "upload my Austin dental CSV as a custom lead list and draft a campaign", "show me hot replies waiting for approval", "find med spas in Florida with a buying signal this week", or "export 500 dental practices in Texas, spend at most 300 credits", and the agent turns them into the right API calls.
+
+## What's new in version 1.11.0 (December 2026)
+
+- Added full **SMB Sales Boost Cold Email** REST API v1 (`/api/v1/cold-email/*`, 57 paths) covering account overview, onboarding, settings, notifications, CC email, domain exclusions, campaigns (plan, edit, samples, approve, duplicate, pause, resume, archive, targeting preview, leads), customer-uploaded **custom lead lists** (with background random-sample quality validation and disclosure of skipped invalid emails on accepted runs), prospect replies inbox, statistics, billing, top-ups, auto top-up, monthly send limits, daily volume, payment methods, and public preview runs.
+- Added the Cold Email-focused remote MCP endpoint `https://smbsalesboost.com/mcp/cold-email` (65 `ce_*` tools) alongside the unified `https://smbsalesboost.com/mcp` endpoint (138 tools total: 65 Cold Email + 73 Data). Cold Email customers can create API keys from the Cold Email dashboard (API & MCP tab) without needing a Data subscription.
+- `SKILL.md`, `REFERENCE.md`, `openapi.json`, and `smb_api.py` are updated to match.
+
+## What's new in version 1.10.7 (November 2026)
+
+- The 14-day free trial now starts with a fixed number of free credits: 200 on Starter, 300 on Growth and 500 on Scale (it was half of the plan's monthly credits). `POST /purchase` reports the new number in `trial.credits`, a trial plan switch (`change-plan` with `mode: switch_trial`) gives the new plan's trial credits minus what the trial already used, and `activate_now` carries the same amount into the rolling balance.
+- Enrichment runs now report their progress: `GET /enrichments/{id}` and `GET /enrichments` carry `progress` (stage, URLs crawled of the total, percent and an estimated time remaining, updated about every 15 seconds) and, when none of the URLs fetched live returned results, a `notice` message to show the user, with `live.noResponse` and `live.filteredOut` saying why.
+- Enrichment files are kept for 90 days after they are ready: run reads carry `result.expiresAt` and `result.expired`, and `GET /enrichments/{id}/download` answers `410 expired` after that.
+- `SKILL.md`, `REFERENCE.md` and `openapi.json` are updated to match.
+
+## What's new in version 1.10.6 (November 2026)
+
+- `GET /leads` now refuses `maxCredits`, `maxResults` and `limit` values it cannot read with `400 bad_request` instead of ignoring them: an empty value, text, a decimal, a negative number, a value given twice, and `0` for `maxResults` or `limit` (`maxCredits=0` still means "only leads I already have"). A bad `maxCredits` used to mean "no cap". Nothing is searched or charged on such a call. `smb_api.py` refuses the same values before sending, as before.
+- CSV exports protect spreadsheets from formula cells: a cell (or a part of it after a semicolon or a tab) that starts with `=`, `+`, `-` or `@` is written with a single quote in front, for example `'=SUM(A1)`. Plain numbers and phone numbers such as `+1 555 010 0000` are not changed. JSON and XLSX are unchanged.
+- Email schedules show who opted out: `GET /email-schedules` and the create / update answers carry `optedOutRecipients` and `optOutProblem` (set when every recipient opted out; such a schedule sends and charges nothing). New: `POST /email-schedules/{id}/opt-outs/remove` removes one opt-out when that person asked to receive the emails again (the script requires `--confirm`).
+- Keyword lists: while a list or its paired list is being refined, `PUT /keyword-lists/{id}` (anything but `name`) and `DELETE /keyword-lists/{id}` answer `409 refinement_in_progress` and change nothing; turn auto-refine off first. `POST /ai/auto-refine/enable` on a list that is already being refined no longer starts a second run.
+- `SKILL.md`, `REFERENCE.md`, `openapi.json` and `smb_api.py` are updated to match.
+
+## What's new in version 1.10.5 (November 2026)
+
+- A search now needs at least one search term on company name, category, registered URL or crawled URL: `businessType`, `categories`, a `nameIncludeTerms`, `urlIncludeTerms` or `crawledUrlIncludeTerms` term of 3+ characters, or `positiveKeywords` with a keyword of 3+ characters searched on at least one of those columns (the default `orColumns` are). Shorter terms and keywords are still applied but do not count. `descriptionIncludeTerms` alone, and keywords searched only on other columns such as city, no longer start a search: `GET /leads` and preview answer `requiresKeywords: true` (nothing charged) and `POST /leads/export` answers `400`. `SKILL.md`, `REFERENCE.md` and `openapi.json` are updated.
+- Searches that combine such a term with filters the fast search columns do not cover (zip, street, has email or phone, description terms, numeric ranges and more) are much faster: the term finds the candidates first and the other filters are checked on those only (`X-Lead-Query-Path: twostep`). Same results as before.
+
+## What's new in version 1.10.4 (November 2026)
+
+- An XLSX export that would put more rows in one file than XLSX allows is now refused with `400 export_too_large` before anything is charged or recorded (it used to be refused after the charge, with a no-cost re-run as the way out). `SKILL.md` and `REFERENCE.md` are updated.
+- The XLSX row limit is now Excel's own, 1,048,576 rows per sheet, instead of 20,000 rows per file, so no export needs to be split for XLSX any more.
+- `POST /leads/export` now answers with download links by default (`exportId` + `downloadUrl` per file), for every export; `inline: true` returns the file bodies for exports of up to 10 MB. The script downloads the files either way. `SKILL.md`, `REFERENCE.md` and `openapi.json` are updated to match.
+- The export blacklist matches websites exactly: a domain blocks itself and its subdomains (and email addresses at them), no longer look-alike domains that merely contain it, and no longer every lead without a website. A value with a path blocks that page, the pages below it and the same site's pages above it (its homepage included), not the site's other pages, and an email address blocks only that address (also when written with `https://` or a trailing `/`). A value without a dot (`plumbing`) blocks nothing. `REFERENCE.md` section 8 is updated.
+- Paging `GET /leads` is faster: `page=1` keeps the search's sorted result for 5 minutes, and `page` 2 and later of the same search read it instead of searching again (`X-Lead-Query-Path: cached`), so pages do not shift when new leads arrive in between. `REFERENCE.md` is updated.
+
+## What's new in version 1.10.3 (November 2026)
+
+- A suggested way to search for a kind of business: look up its categories first with `GET /categories` (one kind of business often spans several, such as Dentist, Dental Clinic and Cosmetic Dentistry), preview with those names as `categories`, and if the category matches are too few, widen the search with `positiveKeywords` over company names and then websites (`orColumns`), or with `businessType`. `SKILL.md` describes it, with an example for "how many dentists were found in the last month"; a request for several kinds of business ("200 dentists and 300 lawyers") is one search per kind, each with its own categories and result count. The MCP server at `/mcp` now gives connected AI assistants the same suggestion in its server instructions. No API change.
+
+## What's new in version 1.10.2 (November 2026)
+
+- `POST /purchase-credits` (and the MCP tool `purchase_credits`): when the bank keeps the charge processing (an India card mandate can take up to about a day), the call now answers `202` with `"status": "processing"`, `"creditsAdded": 0` and `creditsPending`. It is not an error and must not be retried: the credits are added automatically when the bank completes the payment, and the account owner gets an email if it fails. While a credit payment of the account (such a purchase or an auto top-up) is still processing, a new purchase answers `409 payment_processing` and nothing is charged. The script prints a note for the `202` answer. `SKILL.md`, `REFERENCE.md` and `openapi.json` are updated to match.
+- `POST /subscription/change-plan`: moving a running free trial to a plan whose trial needs a card issued in the US, Canada or Europe (Scale) now answers `409 trial_card_not_eligible` when the payment method on file does not qualify; nothing is changed. `REFERENCE.md` and `openapi.json` are updated to match.
+
+## What's new in version 1.10.1 (October 2026)
+
+- The lead reservoir is gone. `maxLeads` on `POST /leads/export` is now a plain cap like `maxResults` (the smaller one applies; `overflowCount` still says how many matching leads were left out), and nothing is kept for a later export: set `excludePurchased: true` to export only leads you have not received yet. Email schedules now send, on every run, the newest matching leads your account has not received before through any channel, up to `maxLeadsPerEmail` (at most 10,000 per email); leads that do not fit go out with a later email, and a quiet run fills up with older matches. Leads parked before stay in the dashboard's Exports tab for a while, where they can be exported or cleared. Because schedules only send leads the account has not received, they no longer send `lead.updated`, and a trigger waits up to 10 minutes for another schedule of the account before it answers `409 schedule_run_in_progress`. `SKILL.md`, `REFERENCE.md` and `openapi.json` are updated to match.
+- `GET /email-schedules` gives every schedule `presetProblem`: `null`, or `{"message": "..."}` when its filter preset holds filters a schedule cannot apply (most often a keyword list deleted after the schedule was created), so a schedule that sends nothing while active is visible. `GET /keyword-lists` gives every list `usedBySchedules` (`[{id, name}]`), the schedules that send today and a delete of the list would stop. `presetProblem` also explains a schedule whose preset has no `hash`, has no positive filter or was deleted. `GET /filter-presets` gives every preset `usedBySchedules` (every schedule that uses it, paused ones too, because deleting a preset also deletes them) and `schedulable` (whether a schedule can run it). The dashboard shows the same on the schedule card, in the Keywords tab's delete dialog and in a new confirmation before the Leads tab deletes a preset that schedules use.
+- Every email schedule has a limit: `maxLeadsPerEmail` is a whole number from 1 to 10,000, and a new schedule gets 100 when it is not set. `null` (which used to remove the limit), 0 and values above 10,000 answer `400 bad_request`. A schedule created before without a limit sends at most 100 leads per email, and `GET /email-schedules` shows it as 100.
+- Email schedules apply every filter of their filter preset, exactly as the dashboard's Leads tab does: category filters (`catkl`, `cati`, `cate`), the email, phone and street filters, the empty / non-empty filters and the company filters now count, and a keyword list matches only the column it is saved under (a list under `nkl`, `ukl`, `ckl` and `catkl` is searched like `positiveKeywords`). A preset holding filters a schedule cannot apply, such as a keyword list that no longer exists, answers `400 preset_not_schedulable` when a schedule is created or changed, and a schedule that already uses it sends nothing: its trigger now answers that same `400` instead of `200`.
+
+## What's new in version 1.10.0 (October 2026)
+
+- Searches by kind of business: pass businessType (plain words, such as dental practices) and the AI categories of that business type are searched first, then company names and websites fill up. categories takes exact names, and list_categories / GET /api/v1/categories looks them up. redirectFilter now defaults to no; pass any for both.
+- Email schedules run filter presets saved from the dashboard only: a preset saved through the API now answers `400 preset_not_schedulable` (such a schedule used to look active and never send).
+
+## What's new in version 1.9.10 (October 2026)
+
+- Cancelling a paid subscription (`POST /subscription/cancel`) now also switches the overage budget off at once and charges any overage used but not yet billed to the card on file right away, instead of letting overage run until the period ends. The answer gains an `overage` block (`switchedOff`, `chargingNowCents`, `collectedLater`), and the script's confirmation text for the call says so. While a cancellation is scheduled, `PATCH /overage-budget` with `"enabled": true` is refused with `409 cancel_pending`; a reactivation leaves the overage budget off until it is turned on again. `SKILL.md`, `REFERENCE.md` and `openapi.json` are updated to match.
+
+## What's new in version 1.9.9 (October 2026)
+
+- The overage budget (`PATCH /overage-budget`) is now capped at half the plan's monthly credit allowance per billing cycle, in credits or the dollar equivalent (it was 5x): Starter 250 credits or $25, Growth 1,000 or $75, Scale 5,000 or $250, Platinum 50,000 or $1,500, Enterprise 125,000 or $2,500. A larger budget is refused with `400`; for more, turn on auto top-up. The credit purchase limit (5x) is unchanged. `REFERENCE.md` and `openapi.json` are updated to match.
+
+## What's new in version 1.9.8 (October 2026)
+
+- Free-trial wording in `SKILL.md` shortened to "One trial per person." No change to commands or behavior.
+
+## What's new in version 1.9.7 (October 2026)
+
+- Cancelling during the 14-day free trial now ends the trial immediately (access and all credits are removed at once, nothing is charged), so `POST /subscription/cancel` needs `{"endTrialNow": true}` for a trial and otherwise answers `409 trial_cancel_confirmation_required`. A paid subscription is still cancelled at the end of the billing period. The call also accepts optional `reasons` and `feedback`.
+- Moving back to your original plan while a downgrade is pending is now free (`changeType: "downgrade_cancelled"`): nothing is charged and the renewal date does not change.
+- If the subscription is set to cancel, `POST /subscription/change-plan` removes the cancellation with any plan change: an upgrade (or a trial `activate_now`) is charged and starts now, a downgrade takes effect at the renewal date, and choosing the current plan reactivates the subscription at no charge (`changeType: "reactivated"`). Every success reports `cancellationRemoved`. After a subscription has ended, `POST /purchase` starts a new one (charged at checkout; an address that has held a subscription gets no free trial, `trial.reason: "previously_subscribed"`).
+- `GET /me` adds `trialExtension` and `billingPause`, the state of the one 14-day trial extension and the one-month billing pause, which are offered in the dashboard only.
+- Description wording: the skill now describes itself as finding high-converting local businesses (SMBs) for outbound sales. No change to commands or behavior.
+- `openapi.json` is again an exact copy of the live API specification (`https://smbsalesboost.com/openapi.json`), including the fields of the `export.leads` integration event ("Exported leads (batched)") added in October 2026.
+- `POST /ai/generate-keywords` no longer deletes anything and can target any categories: send `{"categories": [...]}` (up to 3, also categories that are not in the account's settings) or no body for the account's target categories (1 to 3), plus optional `keywordType` and one-off company details. Each call adds new keyword lists and leaves existing lists, and generations still running, alone, so it no longer needs `--confirm`. The answer includes `keywordJobId`, `categories` and `keywordType`; with no categories to use it answers `400 no_target_categories` instead of a "started" answer that generated nothing. `GET /ai/keyword-status` now shows each job's `categories`, `keywordType`, `error` (for a failed or cancelled job) and `completedAt`, and its `createdAt` is filled.
 
 ## What's new in version 1.9.6 (October 2026)
 
@@ -140,15 +217,15 @@ Never paste your API key into a chat, a shared document or version control.
 | Enterprise | $4,999 | 250,000 | $0.02 each | No |
 
 - Each **new** lead you search or export costs 1 credit. Leads you already received are free to get again, and previews are always free.
-- Unused credits roll over while your subscription is active. A downgrade makes the whole remaining balance (including purchased credits) expire at the next renewal, and cancelling forfeits it when the subscription ends.
-- Free trial: a payment method is required. The plan price is not charged until day 14, when it is charged automatically unless you cancel first. Credits you buy during the trial, and activating the plan early, are charged right away. One trial per person.
+- Unused credits roll over while your subscription is active. A downgrade makes the whole remaining balance (including purchased credits) expire at the next renewal, and cancelling forfeits it when the subscription ends (at once when you cancel during a free trial).
+- Free trial: a payment method is required. The plan price is not charged until day 14, when it is charged automatically unless you cancel first. Cancelling during the trial ends it immediately, together with its access and credits (the agent asks you to confirm that). Credits you buy during the trial, and activating the plan early, are charged right away. One trial per person.
 - URL enrichment: 1 credit per new database match, 0.1 credit per website fetched live, nothing for URLs that return no data.
 - All charges are final; there are no refunds.
 
 ## Safety by design
 
 - **Your approval for anything that costs money.** The agent must ask before buying credits, changing plans, starting a subscription checkout, turning on automatic charges (auto top-up, overage budget) or starting an enrichment. The client script refuses these calls unless the agent adds `--confirm`, which the instructions allow only after you approve.
-- **Your approval before emailing anyone or deleting anything.** Email schedules are created paused for your review; sending, cancelling, deleting and keyword regeneration also need `--confirm`.
+- **Your approval before emailing anyone or deleting anything.** Email schedules are created paused for your review; sending, cancelling and deleting also need `--confirm`.
 - **Your approval before lead data leaves SMB Sales Boost.** Creating a webhook integration, connecting a CRM, pointing an integration at a new destination, re-enabling it, changing the header API key it sends, pushing a lead, sending a test event, retrying a delivery and changing or testing a CRM field mapping all need `--confirm`, after the agent has told you where the data goes. When an API key creates or re-points an integration, the account owner is emailed for each change; during bursts of more than 10 changes in an hour, further changes are combined into summary emails. The webhook signing secret is shown once and the script never saves it to a file.
 - **Credit caps.** The agent previews first for free and sets a credit limit on every search and export. The script refuses an uncapped search or export unless you approved it, and refuses a cap that the API would ignore.
 - **Safe retries.** Only rate-limit and temporary-unavailability errors are retried automatically, and never on a call that creates, changes or sends through an integration. A request that may have charged or sent data is never repeated blindly; the script explains how to check first. Exports, schedule triggers and the other long-running calls carry an idempotency key, so re-running a timed-out call with that key returns the same job instead of charging or sending again.
@@ -173,7 +250,7 @@ sha256sum SKILL.md REFERENCE.md README.md smb_api.py openapi.json
 
 - **MCP server:** a remote Model Context Protocol server at `https://smbsalesboost.com/mcp` (Bearer API key). Details: [server card](https://smbsalesboost.com/.well-known/mcp/server-card.json).
 - **API documentation:** [https://smbsalesboost.com/docs/api](https://smbsalesboost.com/docs/api) and the [OpenAPI specification](https://smbsalesboost.com/openapi.json).
-- **Dashboard-only features:** API key management (including pausing the integrations a key set up when you revoke it), billing details and undoing a cancellation.
+- **Dashboard-only features:** API key management (including pausing the integrations a key set up when you revoke it), billing details, undoing a cancellation, pausing a paid subscription for one billing cycle and extending a free trial by 14 days.
 
 ## Data accuracy
 
